@@ -199,8 +199,9 @@ function base64ToBlob(data){const a=data.split(','),mime=a[0].match(/:(.*?);/)[1
 function keySafe(s){return String(s||'foto').replace(/[^a-z0-9._-]/gi,'_').slice(0,80)}
 async function uploadPhotos(recipientName,onOverallProgress){
  const required=['ktp','rumahFoto','kk','lahanFoto'];for(const k of required)if(!photoFiles[k])throw Error('Foto wajib belum lengkap: '+PHOTO_META.find(x=>x[0]===k)[1]);
- const uploaded={},todo=PHOTO_META.filter(([k])=>photoFiles[k]);let completed=0;progress('uploadProgress',0,'Menyiapkan upload foto…','0 dari '+todo.length+' foto');if(onOverallProgress)onOverallProgress(0,'Menyiapkan upload foto…');for(const [key,label] of PHOTO_META){if(!photoFiles[key])continue;
+ const uploaded={},errors={},todo=PHOTO_META.filter(([k])=>photoFiles[k]);let completed=0;progress('uploadProgress',0,'Menyiapkan upload foto…','0 dari '+todo.length+' foto');if(onOverallProgress)onOverallProgress(0,'Menyiapkan upload foto…');for(const [key,label] of PHOTO_META){if(!photoFiles[key])continue;
   const f=photoFiles[key];setPhotoStatus(key,'Mengunggah ke Google Drive…');
+  try {
   const uploadId=(await api('startUpload',{recipientName,photoKey:key,photoLabel:label,fileName:key+'-'+Date.now()+'.jpg',mime:f.mime})).uploadId;
   const body={uploadId,base64:f.base64,mime:f.mime,fileName:key+'.jpg'};
   // Kirim sebagai text/plain agar tidak memicu CORS preflight. Status akhir dibaca
@@ -232,10 +233,14 @@ async function uploadPhotos(recipientName,onOverallProgress){
   if(!done) {
    const detail=lastStatusError?(' Pemeriksaan status: '+lastStatusError.message):'';
    const network=postError?(' Pengiriman: '+postError.message):'';
-   throw Error('Upload foto '+label+' tidak mendapat konfirmasi dari server setelah 36 detik.'+detail+network+' Periksa deployment Apps Script dan izin Google Drive, lalu coba lagi.');
+   throw Error('Tidak mendapat konfirmasi setelah 36 detik.'+detail+network);
   }
-  uploaded[key]={fileId:done.fileId,url:done.url,name:label};completed++;const pct=Math.round(completed/todo.length*100);progress('uploadProgress',pct,'Upload foto '+completed+' dari '+todo.length,label+' berhasil diunggah');if(onOverallProgress)onOverallProgress(pct,'Foto '+completed+' dari '+todo.length+' berhasil diunggah');setPhotoStatus(key,'Tersimpan di Drive · '+(f.size/1024).toFixed(0)+' KB');
- }return uploaded;
+  uploaded[key]={fileId:done.fileId,url:done.url,name:label};completed++;setPhotoStatus(key,'Tersimpan di Drive · '+(f.size/1024).toFixed(0)+' KB');
+  } catch(err) { errors[key]=err.message||String(err); setPhotoStatus(key,'Gagal: '+errors[key]); }
+  const pct=Math.round((completed+Object.keys(errors).length)/todo.length*100);
+  progress('uploadProgress',pct,'Memproses foto '+(completed+Object.keys(errors).length)+' dari '+todo.length,(completed)+' berhasil · '+Object.keys(errors).length+' gagal');
+  if(onOverallProgress)onOverallProgress(pct,'Foto '+(completed+Object.keys(errors).length)+' dari '+todo.length+' diproses');
+ }return {uploaded,errors};
 }
 function setPhotoStatus(key,msg){const el=document.getElementById('status-'+key);if(el)el.textContent=msg}
 async function login(){
@@ -282,20 +287,31 @@ async function submitSurvey(e){
  progress('saveProgress',3,'Memvalidasi data survei…','Mohon jangan tutup aplikasi');
  try{
   const d=formData(),s=calculate(d);latestPayload={...d,score:s};
-  await saveDraft(true); // checkpoint lokal sebelum upload; tidak dihapus jika server gagal.
-  progress('saveProgress',10,'Menyiapkan dokumentasi…','Foto akan diunggah satu per satu');
-  const photos=await uploadPhotos(d.nama,(pct,label)=>progress('saveProgress',10+Math.round(pct*.72),label,'Proses upload dokumentasi survei'));
-  latestPayload.photos=photos;
-  progress('saveProgress',85,'Menyimpan hasil survei…','Mengirim data ke Google Sheets');
+  // Checkpoint offline first, then persist the survey row before any Drive upload.
+  await saveDraft(true);
+  progress('saveProgress',15,'Menyimpan data survei…','Membuat nomor baris di Google Sheets');
   const saved=await api('submit',latestPayload);
-  progress('saveProgress',100,'Selesai',saved.message||'Hasil survei berhasil dikonfirmasi Google Sheets');
-  msg.innerHTML='<div class="notice">Data survei dan dokumentasi berhasil disimpan ke Google Sheets dan Google Drive.</div>';
-  await draftDelete();
-  document.getElementById('draftStatus').textContent='Draft dihapus karena survei sudah berhasil tersimpan ke server.';
-  document.getElementById('surveyForm').reset();Object.keys(photoFiles).forEach(k=>delete photoFiles[k]);
-  document.querySelectorAll('[data-photo]').forEach(el=>{el.value='';const k=el.dataset.photo;document.getElementById('preview-'+k).classList.add('hidden');setPhotoStatus(k,'Belum dipilih')});
-  document.querySelector('[name=tanggalSurvey]').value=new Date().toISOString().slice(0,10);document.querySelector('.score-num').textContent='—';
- }catch(err){progress('saveProgress',0,'Penyimpanan gagal',err.message);msg.innerHTML='<div class="notice error">'+escapeHtml(err.message)+'</div>'}
+  const surveyRow=saved.row;
+  progress('saveProgress',20,'Data survei tersimpan','Baris Google Sheets: '+surveyRow+' · Status: Menunggu upload foto');
+  const result=await uploadPhotos(d.nama,(pct,label)=>progress('saveProgress',20+Math.round(pct*.65),label,'Baris survei '+surveyRow+' sudah aman di Google Sheets'));
+  const photos=result.uploaded||{};
+  progress('saveProgress',88,'Memperbarui data dokumentasi…','Menyimpan File ID dan URL foto ke baris '+surveyRow);
+  const updated=await api('updatePhotos',{row:surveyRow,photos});
+  const failed=Object.keys(result.errors||{});
+  if(failed.length){
+    progress('saveProgress',100,'Upload sebagian',failed.length+' foto gagal; data survei tetap tersimpan');
+    msg.innerHTML='<div class="notice error">Data survei tersimpan pada baris '+surveyRow+'. Status: <b>Upload sebagian</b>. Foto gagal: '+escapeHtml(failed.join(', '))+'. Draft lokal dipertahankan agar upload dapat dicoba kembali.</div>';
+    document.getElementById('draftStatus').textContent='Data server tersimpan pada baris '+surveyRow+'; draft lokal dipertahankan karena ada foto gagal.';
+  } else {
+    progress('saveProgress',100,'Selesai','Semua foto berhasil diunggah dan status diperbarui');
+    msg.innerHTML='<div class="notice">Data survei tersimpan pada baris '+surveyRow+' dan seluruh foto berhasil diunggah. Status: <b>'+escapeHtml(updated.status)+'</b>.</div>';
+    await draftDelete();
+    document.getElementById('draftStatus').textContent='Draft dihapus karena survei dan dokumentasi berhasil dikonfirmasi server.';
+    document.getElementById('surveyForm').reset();Object.keys(photoFiles).forEach(k=>delete photoFiles[k]);
+    document.querySelectorAll('[data-photo]').forEach(el=>{el.value='';const k=el.dataset.photo;document.getElementById('preview-'+k).classList.add('hidden');setPhotoStatus(k,'Belum dipilih')});
+    document.querySelector('[name=tanggalSurvey]').value=new Date().toISOString().slice(0,10);document.querySelector('.score-num').textContent='—';
+  }
+ }catch(err){progress('saveProgress',0,'Proses belum tuntas',err.message);msg.innerHTML='<div class="notice error">'+escapeHtml(err.message)+' Data yang sudah tersimpan di Google Sheets tidak dihapus. Periksa status survei sebelum mengirim ulang agar tidak membuat baris duplikat.</div>'}
  finally{btn.disabled=false;}
 }
 async function loadResults(){const body=document.getElementById('resultRows');body.innerHTML='<tr><td colspan="6">Memuat data…</td></tr>';try{const r=await api('list');records=r.records||[];body.innerHTML=records.length?records.map((x,i)=>`<tr><td>${escapeHtml(x.tanggalSurvey||'')}</td><td>${escapeHtml(x.nama||'')}</td><td>${escapeHtml(x.surveyor||'')}</td><td><b>${x.scoreTotal||0}</b></td><td>${escapeHtml(x.category||'')}</td><td><button class="btn secondary" onclick="pdfRecord(${i})">PDF</button></td></tr>`).join(''):'<tr><td colspan="6">Belum ada data survei.</td></tr>'}catch(e){body.innerHTML='<tr><td colspan="6">'+escapeHtml(e.message)+'</td></tr>'}}
