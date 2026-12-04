@@ -66,7 +66,20 @@
 const API_URL="https://script.google.com/macros/s/AKfycbyQyyYr_qKBHkEhPTzXE7KY6MgK9Oey7k4MDBPqgT6M-qp_1GPDEgYdfeMZsSMeeAL0Ig/exec";
 let session=JSON.parse(localStorage.getItem('jamur_session')||'null'), latestPayload=null, records=[];
 const photoFiles={}; const PHOTO_META=[['ktp','Foto KTP'],['rumahFoto','Foto Rumah'],['kk','Foto KK'],['lahanFoto','Foto Lahan'],['pendukung1','Foto Pendukung 1'],['pendukung2','Foto Pendukung 2']];
-function api(action,data={}){return new Promise((resolve,reject)=>{if(!API_URL.startsWith('https://script.google.com/'))return reject(Error('URL Apps Script belum diatur di index.html'));const cb='cb_'+Math.random().toString(36).slice(2);const s=document.createElement('script');const timer=setTimeout(()=>{cleanup();reject(Error('Server tidak merespons. Periksa koneksi dan URL Web App.'))},20000);function cleanup(){clearTimeout(timer);delete window[cb];s.remove()}window[cb]=(r)=>{cleanup();r&&r.ok?resolve(r):reject(Error(r&&r.message||'Permintaan gagal'))};const params=new URLSearchParams({action,callback:cb,token:session?.token||'',payload:btoa(unescape(encodeURIComponent(JSON.stringify(data))))});s.src=API_URL+'?'+params.toString();s.onerror=()=>{cleanup();reject(Error('Tidak dapat menghubungi Google Apps Script'))};document.body.appendChild(s)})}
+function api(action,data={}){
+ return new Promise((resolve,reject)=>{
+  if(!API_URL.startsWith('https://script.google.com/'))return reject(Error('URL Apps Script belum diatur di index.html.'));
+  const cb='cb_'+Math.random().toString(36).slice(2),s=document.createElement('script');
+  let settled=false;
+  const timer=setTimeout(()=>{if(settled)return;settled=true;cleanup();reject(Error('Server Apps Script tidak merespons dalam 25 detik. Periksa URL Web App, deployment versi terbaru, dan akses Siapa saja.'))},25000);
+  function cleanup(){clearTimeout(timer);try{delete window[cb]}catch(e){window[cb]=undefined}if(s.parentNode)s.parentNode.removeChild(s)}
+  window[cb]=(r)=>{if(settled)return;settled=true;cleanup();if(r&&r.ok===true)resolve(r);else reject(Error(r&&r.message||('Aksi '+action+' gagal tanpa pesan dari server.')))};
+  const params=new URLSearchParams({action,callback:cb,token:session?.token||'',payload:btoa(unescape(encodeURIComponent(JSON.stringify(data))))});
+  s.src=API_URL+'?'+params.toString();
+  s.onerror=()=>{if(settled)return;settled=true;cleanup();reject(Error('Tidak dapat memuat respons Apps Script. Pastikan URL /exec benar dan deployment dapat diakses.'))};
+  document.body.appendChild(s);
+ });
+}
 
 document.querySelectorAll('[data-photo]').forEach(el=>el.addEventListener('change',async e=>{
  const key=e.target.dataset.photo,file=e.target.files[0];if(!file)return;
@@ -94,10 +107,37 @@ async function uploadPhotos(recipientName,onOverallProgress){
   const f=photoFiles[key];setPhotoStatus(key,'Mengunggah ke Google Drive…');
   const uploadId=(await api('startUpload',{recipientName,photoKey:key,photoLabel:label,fileName:key+'-'+Date.now()+'.jpg',mime:f.mime})).uploadId;
   const body={uploadId,base64:f.base64,mime:f.mime,fileName:key+'.jpg'};
-  // no-cors text/plain POST avoids a preflight; completion is confirmed by a JSONP status check.
-  await fetch(API_URL,{method:'POST',mode:'no-cors',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action:'uploadPhoto',payload:body})});
-  let done=null;for(let n=0;n<40;n++){await new Promise(r=>setTimeout(r,700));try{const st=await api('uploadStatus',{uploadId});if(st.status==='done'){done=st;break}if(st.status==='error')throw Error(st.message||'Upload foto gagal');const partial=Math.min(95,Math.round(((completed+(n+1)/40)/todo.length)*100));progress('uploadProgress',partial,'Menunggu upload '+label+'…', 'Foto '+(completed+1)+' dari '+todo.length+' sedang diproses di Google Drive');if(onOverallProgress)onOverallProgress(partial,'Mengunggah '+label+'…');}catch(err){if(n===39)throw err}}
-  if(!done)throw Error('Upload foto belum selesai. Coba ulangi untuk foto '+label);
+  // Kirim sebagai text/plain agar tidak memicu CORS preflight. Status akhir dibaca
+  // melalui JSONP karena respons POST Apps Script bersifat opaque lintas-origin.
+  let postError=null;
+  try {
+   await fetch(API_URL,{method:'POST',mode:'no-cors',redirect:'follow',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({action:'uploadPhoto',payload:body})});
+  } catch(fetchErr) {
+   // Request mungkin sudah diterima server sebelum browser melaporkan kegagalan jaringan.
+   postError=fetchErr;
+  }
+  let done=null,lastStatusError=null;
+  for(let n=0;n<45;n++){
+   await new Promise(r=>setTimeout(r,800));
+   let st;
+   try {
+    st=await api('uploadStatus',{uploadId});
+   } catch(err) {
+    lastStatusError=err;
+    continue; // Gangguan jaringan sementara: coba periksa status lagi.
+   }
+   if(st.status==='error')throw Error(st.message||'Google Apps Script gagal menyimpan foto.');
+   if(st.status==='done' && st.fileId){done=st;break;}
+   lastStatusError=null;
+   const partial=Math.min(94,Math.round(((completed+(n+1)/45)/todo.length)*100));
+   progress('uploadProgress',partial,'Menunggu upload '+label+'…','Foto '+(completed+1)+' dari '+todo.length+' sedang diproses di Google Drive');
+   if(onOverallProgress)onOverallProgress(partial,'Mengunggah '+label+'…');
+  }
+  if(!done) {
+   const detail=lastStatusError?(' Pemeriksaan status: '+lastStatusError.message):'';
+   const network=postError?(' Pengiriman: '+postError.message):'';
+   throw Error('Upload foto '+label+' tidak mendapat konfirmasi dari server setelah 36 detik.'+detail+network+' Periksa deployment Apps Script dan izin Google Drive, lalu coba lagi.');
+  }
   uploaded[key]={fileId:done.fileId,url:done.url,name:label};completed++;const pct=Math.round(completed/todo.length*100);progress('uploadProgress',pct,'Upload foto '+completed+' dari '+todo.length,label+' berhasil diunggah');if(onOverallProgress)onOverallProgress(pct,'Foto '+completed+' dari '+todo.length+' berhasil diunggah');setPhotoStatus(key,'Tersimpan di Drive · '+(f.size/1024).toFixed(0)+' KB');
  }return uploaded;
 }
@@ -150,8 +190,8 @@ async function submitSurvey(e){
   const photos=await uploadPhotos(d.nama,(pct,label)=>progress('saveProgress',10+Math.round(pct*.72),label,'Proses upload dokumentasi survei'));
   latestPayload.photos=photos;
   progress('saveProgress',85,'Menyimpan hasil survei…','Mengirim data ke Google Sheets');
-  await api('submit',latestPayload);
-  progress('saveProgress',100,'Selesai','Hasil survei berhasil disimpan');
+  const saved=await api('submit',latestPayload);
+  progress('saveProgress',100,'Selesai',saved.message||'Hasil survei berhasil dikonfirmasi Google Sheets');
   msg.innerHTML='<div class="notice">Data survei dan dokumentasi berhasil disimpan ke Google Sheets dan Google Drive.</div>';
   document.getElementById('surveyForm').reset();Object.keys(photoFiles).forEach(k=>delete photoFiles[k]);
   document.querySelectorAll('[data-photo]').forEach(el=>{el.value='';const k=el.dataset.photo;document.getElementById('preview-'+k).classList.add('hidden');setPhotoStatus(k,'Belum dipilih')});
