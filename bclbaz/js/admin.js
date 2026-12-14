@@ -226,14 +226,97 @@ function showBclForm(id=""){
 }
 
 function showAssignmentForm(){
- const pending=[...bcls].sort((a,b)=>String(a.name||a.id).localeCompare(String(b.name||b.id),"id")),zmarts=users.filter(x=>x.role==="zmart"&&x.active!==false);
- openModal(`<h2>Buat Penugasan</h2><p class="muted">Silahkan Buat Penugasan Baru.</p><form id="assignmentForm"><label>BCL<select name="bclId" required><option value="">Pilih BCL</option>${pending.map(x=>`<option value="${esc(x.id)}">${esc(x.id)} — ${esc(x.name)} — ${esc(x.district||"")}</option>`).join("")}</select></label><div id="assignmentBclPreview" class="assignment-preview"></div><label>ZMart<select name="zmartUid" required><option value="">Pilih ZMart</option>${zmarts.map(x=>`<option value="${esc(x.uid)}">${esc(x.name)} — ${esc(x.area||"")}</option>`).join("")}</select></label><label>Nama paket<input name="packageName" value="Paket Sembako BCL"></label><label>Isi paket (pisahkan dengan koma)<textarea name="items">Uang Tunai Rp 100.000, Minyak Fortune 2L, Gula Kemasan 1Kg, Kecap Bangau 265ml, Sedap Kuah isi 5, Frisian Flag 535gr, Sarden 155gr, Sosro Celup isi 30, Roma Kelapa, Sedap Goreng isi 3, Royco isi 2</textarea></label><label>Deadline penyelesaian tugas<input name="deadline" type="datetime-local" required></label><label>Ongkos kirim per km (Rp)<input name="costPerKm" type="number" min="0" step="500" value="2000" required></label><small class="muted">Jarak dihitung perkiraan garis lurus jika tautan Maps berisi koordinat.</small><button id="saveAssignmentBtn" class="btn primary full">Buat Penugasan</button></form>`);
- const select=$("#assignmentForm select[name=bclId]"),preview=$("#assignmentBclPreview");
- const updatePreview=()=>{const x=bcls.find(v=>v.id===select.value);preview.innerHTML=x?`<div class="verified"><b>✓ Data BCL tersimpan</b><span>${esc(x.name)}</span><small>ID ${esc(x.id)} • ${esc(x.district||"-")} • ${esc(x.village||"-")}</small><small>${esc(x.address||"Alamat belum diisi")}</small><small><b>Status terakhir:</b> ${esc(x.status||"BELUM_DITUGASKAN")} • BCL dapat ditugaskan kembali.</small></div>`:""};
- select.onchange=updatePreview;updatePreview();
- $("#assignmentForm").onsubmit=async e=>{e.preventDefault();const btn=$("#saveAssignmentBtn");btn.disabled=true;btn.textContent="Menyimpan...";setLoading(true,"Menyimpan penugasan...");try{const f=new FormData(e.target);const items=String(f.get("items")||"").split(",").map(x=>({name:x.trim(),checked:false})).filter(x=>x.name);await createAssignment({bclId:f.get("bclId"),zmartUid:f.get("zmartUid"),packageName:f.get("packageName"),items,deadline:f.get("deadline"),costPerKm:Number(f.get("costPerKm")||0)});$("#modal").close();await loadAll();renderAll();toast("Penugasan dibuat.")}catch(err){toast(err.message,"error");btn.disabled=false;btn.textContent="Buat Penugasan"}finally{setLoading(false)}};
-}
+  const available=[...bcls].sort((a,b)=>String(a.name||a.id).localeCompare(String(b.name||b.id),"id"));
+  const zmarts=users.filter(x=>x.role==="zmart"&&x.active!==false);
+  openModal(`<h2>Buat Penugasan</h2><p class="muted">Cari dan pilih satu atau beberapa BCL untuk ditugaskan ke ZMart yang sama.</p>
+  <form id="assignmentForm">
+    <label>Cari BCL
+      <input id="assignmentBclSearch" type="search" placeholder="Ketik nama, ID, kecamatan, atau desa BCL..." autocomplete="off">
+    </label>
+    <div class="assignment-bcl-toolbar">
+      <span id="assignmentBclCount" class="muted">0 BCL dipilih</span>
+      <button type="button" class="btn small" id="selectVisibleBcl">Pilih hasil pencarian</button>
+      <button type="button" class="btn small ghost" id="clearSelectedBcl">Hapus pilihan</button>
+    </div>
+    <div id="assignmentBclOptions" class="assignment-bcl-options" role="group" aria-label="Daftar BCL"></div>
+    <div id="assignmentBclPreview" class="assignment-preview"></div>
+    <label>ZMart<select name="zmartUid" required><option value="">Pilih ZMart</option>${zmarts.map(x=>`<option value="${esc(x.uid)}">${esc(x.name)} — ${esc(x.area||"")}</option>`).join("")}</select></label>
+    <label>Nama paket<input name="packageName" value="Paket Sembako BCL"></label>
+    <label>Isi paket (pisahkan dengan koma)<textarea name="items">Uang Tunai Rp 100.000, Minyak Fortune 2L, Gula Kemasan 1Kg, Kecap Bangau 265ml, Sedap Kuah isi 5, Frisian Flag 535gr, Sarden 155gr, Sosro Celup isi 30, Roma Kelapa, Sedap Goreng isi 3, Royco isi 2</textarea></label>
+    <label>Deadline penyelesaian tugas<input name="deadline" type="datetime-local" required></label>
+    <label>Ongkos kirim per km (Rp)<input name="costPerKm" type="number" min="0" step="500" value="2000" required></label>
+    <small class="muted">Setiap BCL terpilih akan dibuatkan penugasan tersendiri untuk ZMart yang sama. Jarak dihitung perkiraan garis lurus jika tautan Maps berisi koordinat.</small>
+    <button id="saveAssignmentBtn" class="btn primary full" disabled>Buat Penugasan</button>
+  </form>`);
 
+  const selected=new Set();
+  const search=$("#assignmentBclSearch");
+  const options=$("#assignmentBclOptions");
+  const preview=$("#assignmentBclPreview");
+  const saveBtn=$("#saveAssignmentBtn");
+
+  const updateSelection=()=>{
+    const chosen=available.filter(x=>selected.has(String(x.id)));
+    $("#assignmentBclCount").textContent=`${chosen.length} BCL dipilih`;
+    saveBtn.disabled=chosen.length===0;
+    preview.innerHTML=chosen.length
+      ? `<div class="verified"><b>✓ ${chosen.length} BCL dipilih</b><div class="assignment-selected-list">${chosen.map(x=>`<div><b>${esc(x.name||x.id)}</b><small>${esc(x.id)} • ${esc(x.district||"-")} • ${esc(x.village||"-")}</small></div>`).join("")}</div></div>`
+      : `<p class="muted">Belum ada BCL yang dipilih.</p>`;
+  };
+
+  const renderOptions=()=>{
+    const term=(search.value||"").trim().toLowerCase();
+    const rows=available.filter(x=>[x.id,x.name,x.district,x.village,x.address].join(" ").toLowerCase().includes(term));
+    options.innerHTML=rows.map(x=>{
+      const id=String(x.id),checked=selected.has(id);
+      return `<label class="assignment-bcl-option">
+        <input type="checkbox" data-assignment-bcl="${esc(id)}" ${checked?"checked":""}>
+        <span><b>${esc(x.name||x.id)}</b><small>${esc(x.id)} • ${esc(x.district||"-")} • ${esc(x.village||"-")}</small></span>
+        <span class="muted">${esc(x.status||"BELUM_DITUGASKAN")}</span>
+      </label>`;
+    }).join("")||`<p class="muted">BCL tidak ditemukan.</p>`;
+    qsa("[data-assignment-bcl]").forEach(input=>input.onchange=()=>{
+      const id=input.dataset.assignmentBcl;
+      if(input.checked)selected.add(id);else selected.delete(id);
+      updateSelection();
+    });
+  };
+
+  search.oninput=renderOptions;
+  $("#selectVisibleBcl").onclick=()=>{
+    const term=(search.value||"").trim().toLowerCase();
+    available.filter(x=>[x.id,x.name,x.district,x.village,x.address].join(" ").toLowerCase().includes(term))
+      .forEach(x=>selected.add(String(x.id)));
+    renderOptions();updateSelection();
+  };
+  $("#clearSelectedBcl").onclick=()=>{selected.clear();renderOptions();updateSelection()};
+  renderOptions();updateSelection();
+
+  $("#assignmentForm").onsubmit=async e=>{
+    e.preventDefault();
+    const ids=available.filter(x=>selected.has(String(x.id))).map(x=>x.id);
+    if(!ids.length){toast("Pilih minimal satu BCL.","error");return}
+    const btn=$("#saveAssignmentBtn");btn.disabled=true;btn.textContent="Menyimpan penugasan...";
+    setLoading(true,`Menyimpan ${ids.length} penugasan BCL...`);
+    try{
+      const f=new FormData(e.target);
+      const items=String(f.get("items")||"").split(",").map(x=>({name:x.trim(),checked:false})).filter(x=>x.name);
+      const commonData={
+        zmartUid:f.get("zmartUid"),
+        packageName:f.get("packageName"),
+        items,
+        deadline:f.get("deadline"),
+        costPerKm:Number(f.get("costPerKm")||0)
+      };
+      for(const bclId of ids) await createAssignment({...commonData,bclId});
+      $("#modal").close();await loadAll();renderAll();
+      toast(`${ids.length} penugasan BCL berhasil dibuat.`);
+    }catch(err){
+      toast(err.message||"Gagal membuat penugasan.","error");
+      btn.disabled=false;btn.textContent="Buat Penugasan";
+    }finally{setLoading(false)}
+  };
+}
 function showSpjForm(){
  const m=$("#deliveryMonth").value;
  if(!m){toast("Pilih bulan terlebih dahulu pada filter Penyaluran.","error");return}
